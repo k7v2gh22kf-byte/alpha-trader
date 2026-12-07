@@ -1,4 +1,4 @@
-"""Alpha Trader V6.4 — paper trading research only. No private API or real orders."""
+"""Alpha Trader V6.5 — paper trading research only. No private API or real orders."""
 import os, json, time, math, threading, urllib.request, tempfile, sys, base64, hmac, copy
 from pathlib import Path
 from datetime import datetime, timezone
@@ -21,7 +21,7 @@ MAX_SPREAD=.005
 METHODS=('cash','hold','trend','breakout','pullback','reversal')
 INITIAL=100.; FEE=.008; SLIP=.001
 ROOT=Path(os.environ.get('RAILWAY_VOLUME_MOUNT_PATH','/data'))
-FILE=ROOT/'alpha_v64.json'; LOCK=threading.RLock()
+FILE=ROOT/'alpha_v65.json'; LOCK=threading.RLock()
 PASSWORD=os.getenv('DASHBOARD_PASSWORD','')
 
 def utc(t=None):
@@ -205,7 +205,7 @@ def research(rows):
         for x in w.values():x.pop('closed_returns',None)
     return dict(bougies=len(rows),jours=len(rows)/24,segments=len(blocks),debut=utc(rows[start][0]),separation=utc(rows[mid][0]),fin=utc(rows[-1][0]+3600),fenetres=windows,stress=stress,admissibles=eligible,expectancy=report,chosen=chosen)
 
-def fresh():return dict(version=64,started=utc(),main=portfolio(),pairs={},errors={},updated=None,paused=False,last=None,curve=[],cooldowns={},loss_streak={},day=None,day_start=INITIAL,day_pause=False,decision='En attente des données')
+def fresh():return dict(version=65,started=utc(),main=portfolio(),pairs={},errors={},updated=None,paused=False,last=None,curve=[],cooldowns={},loss_streak={},day=None,day_start=INITIAL,day_pause=False,decision='En attente des données')
 
 def save(s,path=FILE):
     path.parent.mkdir(parents=True,exist_ok=True);tmp=path.with_suffix('.tmp')
@@ -299,6 +299,74 @@ def archive_worker():
             print('Archives',quarter,repr(e),flush=True)
         time.sleep(2)
 
+def experimental_state():
+    return dict(p=portfolio(),last=None,entry_time=None,cooldowns={},day=None,day_start=INITIAL,day_pause=False,paused=False,decision='En attente des données',curve=[])
+
+def experimental_signal(rows):
+    # Closed candles only. Heuristic for research, not a calibrated forecast.
+    if len(rows)<97:return None
+    f=features(rows,len(rows)-1)
+    c=f['close']; r1=c/rows[-2][4]-1; r3=c/rows[-4][4]-1
+    if not .001<=f['atr']<=.05:return None
+    if r1>.002 and r3>.004 and c>f['fast'] and f['vr']>=.6:
+        return ('Momentum expérimental',r3+0.5*r1)
+    if r1>.004 and c>f['prev'] and 25<=f['rsi']<=55 and f['vr']>=.8:
+        return ('Rebond expérimental',r1)
+    return None
+
+def experimental_cycle(s,feeds,stamp):
+    e=s.setdefault('experimental',experimental_state());p=e['p'];pair=p['pair']
+    q=s['pairs'].get(pair,{});bid=q.get('bid',0.)
+    if p['qty'] and not bid:
+        e['decision']='Cotation de la position indisponible';return
+    v=mark(p,bid);day=utc(stamp)[:10]
+    if e['day']!=day:
+        e['day']=day;e['day_start']=e['curve'][-1][1] if e['curve'] else INITIAL;e['day_pause']=False
+    if v<=e['day_start']*.97:e['day_pause']=True
+    if v<=p['peak']*.90:e['paused']=True
+    sold=False
+    if p['qty'] and pair in feeds:
+        gain=net(p,bid)/p['cost']-1
+        reason=None
+        if e['paused'] or e['day_pause']:reason='Protection du portefeuille'
+        elif gain<=-.035:reason='Stop net expérimental'
+        elif gain>=.03:reason='Objectif net expérimental'
+        elif stamp-(e['entry_time'] or stamp)>=86400:reason='Durée maximale 24 h'
+        if reason:
+            sell(p,bid,stamp,reason);sold=True;e['entry_time']=None
+            if p['trades'][-1]['net_pct']<0:e['cooldowns'][pair]=stamp+21600
+    e['decision']='Aucun signal expérimental'
+    if e['paused'] or e['day_pause']:e['decision']='Protection active — achats suspendus'
+    elif p['qty']:e['decision']='Position expérimentale : '+p['pair'] if pair in feeds else 'Position ouverte : cotation non actualisée'
+    elif len(feeds)<math.ceil(len(PAIRS)*.75) or len({r[-1][0] for r,b,a,v in feeds.values()})!=1:
+        e['decision']='Flux insuffisants ou désynchronisés'
+    else:
+        t=next(iter(feeds.values()))[0][-1][0]
+        if e['last']==t:e['decision']='Attente de la prochaine bougie horaire'
+        else:
+            e['last']=t
+            if not sold:
+                candidates=[]
+                for k,(rows,b,a,turnover) in feeds.items():
+                    if k in s['errors'] or stamp<e['cooldowns'].get(k,0):continue
+                    if turnover<MIN_VOLUME or (a-b)/((a+b)/2)>MAX_SPREAD:continue
+                    sig=experimental_signal(rows)
+                    if sig:candidates.append((sig[1],k,sig[0]))
+                if candidates:
+                    _,k,n=max(candidates)
+                    buy(p,p['cash']*.20,feeds[k][2],k,n,stamp)
+                    if p['qty']:
+                        e['entry_time']=stamp;e['decision']='Achat expérimental : '+k+' / '+n
+    v=mark(p,s['pairs'].get(p['pair'],{}).get('bid',0.))
+    e['curve'].append([stamp,round(v,4)]);e['curve']=e['curve'][-10000:]
+
+def experimental_snapshot(s):
+    e=s.get('experimental') or experimental_state();p=e['p']
+    z=metrics(p,s['pairs'].get(p['pair'],{}).get('bid',0.))
+    returns=[t['net_pct'] for t in p['trades'] if t['action']=='VENTE']
+    z.update(decision=e['decision'],mean_net=statistics.mean(returns) if returns else None,curve=e['curve'][-500:])
+    return z
+
 def cycle(s,feeds,errors,stamp):
     # Partial data: keep last marks for display, no new entries; available positions may be exited.
     s['errors']=dict(errors); s['updated']=utc(stamp); s['decision']='Aucun signal admissible'
@@ -371,16 +439,17 @@ def cycle(s,feeds,errors,stamp):
     bid=s['pairs'].get(p['pair'],{}).get('bid',0.);v=mark(p,bid)
     s['diagnostic']=dict(loaded=sum(len(q['rows'])>=MIN_HISTORY for q in s['pairs'].values()),admissibles=sum(len(q['test']['admissibles']) for q in s['pairs'].values() if q.get('test')),max_days=max((len(q['rows'])/24 for q in s['pairs'].values()),default=0))
     s['curve'].append([stamp,round(v,4)]);s['curve']=s['curve'][-10000:]
+    experimental_cycle(s,feeds,stamp)
 
 def snapshot(s):
     with LOCK:
         p=s['main'];bid=s['pairs'].get(p['pair'],{}).get('bid',0.)
         old={}
-        for v in (2,3,6,61,62,63):
+        for v in (2,3,6,61,62,63,64):
             try:
                 a=json.loads((ROOT/f'alpha_v{v}.json').read_text());old[str(v)]={'conserve':True,'realise':a.get('realized',a.get('main',{}).get('realized'))}
             except (OSError,ValueError):old[str(v)]={'conserve':False}
-        return dict(diagnostic=s.get('diagnostic',{}),imports=dict(ARCHIVE_STATUS),univers=list(PAIRS),main=metrics(p,bid),started=s['started'],updated=s['updated'],errors=s['errors'].copy(),paused=s['paused'],decision=s['decision'],curve=s['curve'][-500:],archives=old,pairs={k:dict(test=q['test'],gaps=q['gaps'],turnover=q['turnover'],quote=utc(q['quote']),spread=round(100*(q['ask']-q['bid'])/((q['ask']+q['bid'])/2),3),shadow={n:metrics(z,q['bid']) for n,z in q['shadow'].items()}) for k,q in s['pairs'].items()})
+        return dict(experimental=experimental_snapshot(s),diagnostic=s.get('diagnostic',{}),imports=dict(ARCHIVE_STATUS),univers=list(PAIRS),main=metrics(p,bid),started=s['started'],updated=s['updated'],errors=s['errors'].copy(),paused=s['paused'],decision=s['decision'],curve=s['curve'][-500:],archives=old,pairs={k:dict(test=q['test'],gaps=q['gaps'],turnover=q['turnover'],quote=utc(q['quote']),spread=round(100*(q['ask']-q['bid'])/((q['ask']+q['bid'])/2),3),shadow={n:metrics(z,q['bid']) for n,z in q['shadow'].items()}) for k,q in s['pairs'].items()})
 
 def commit_cycle(s,feeds,errors,stamp,path=FILE):
     # Only publish a complete cycle after durable save; failed cycles cannot create phantom trades.
@@ -417,12 +486,12 @@ def engine(s):
             print(repr(e),flush=True)
         time.sleep(60)
 
-PAGE=r'''<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Alpha Trader V6.4</title><style>
+PAGE=r'''<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Alpha Trader V6.5</title><style>
 body{font:16px system-ui;background:#10141e;color:#eef2ff;padding:16px;max-width:780px;margin:auto}h1{color:#8eafff;font-size:30px}section,details{background:#202938;border-radius:16px;padding:16px;margin:12px 0}small{color:#b4c0d5}.big{font-size:44px;font-weight:700}.pos{color:#72dbab}.neg{color:#ff9292}.grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}b{display:block;font-size:21px}svg{width:100%;height:auto}table{width:100%;border-collapse:collapse;font-size:13px}td,th{padding:7px 3px;text-align:right;border-bottom:1px solid #475569}td:first-child,th:first-child{text-align:left}summary{cursor:pointer;font-weight:600}pre{white-space:pre-wrap;overflow-wrap:anywhere}select{font:inherit}</style>
-<h1>ALPHA TRADER V6.4</h1><p>Simulation uniquement · aucun ordre réel</p><section><small>Capital du portefeuille principal · départ 100 € · objectif expérimental 1 000 €</small><div class="big" id="capital">—</div><b id="result"></b><p id="status">Chargement…</p><p id="decision"></p><p id="diagnostic"></p><p id="imports"></p><svg id="chart" viewBox="0 0 320 110" aria-label="Évolution du capital"></svg><small id="range"></small></section><section class="grid" id="stats"></section><section><h3>Position ouverte</h3><div id="position"></div></section><section><h3>Dernières transactions</h3><div id="trades"></div></section><details><summary>Analyses avancées et stratégies de comparaison</summary><p>Portefeuilles de recherche distincts, non cumulés au solde principal.</p><select id="pair"><option>XBTEUR</option></select><div id="research"></div></details><details><summary>Archives et limites</summary><p id="archives"></p><p>Frais hypothétiques taker de 0,8 % par ordre, glissement 0,1 %. Tests historiques sur bougies horaires, spread historique supposé 0,1 %, stress à 0,5 %. Sélection sur la première moitié, contrôle sur la seconde : 20 ventes minimum en sélection, 30 en validation et 8 semaines de sorties sous stress. Borne bootstrap indicative positive exigée. Pause après perte et limite journalière expérimentales. Filtre de volume 100 000 € sur 24h. Minimum 180 jours de bougies ; les périodes disjointes sont testées séparément. Les archives officielles Q1–Q3 2026 peuvent être importées automatiquement si le serveur accepte les requêtes HTTP partielles. Les manques ne sont pas comblés. Ces seuils sont expérimentaux, aucune validation indépendante après sélection. Tests recalculés sur fenêtres mobiles : biais de sélection et dépendance possibles. Aucune preuve de rentabilité. Le portefeuille principal peut rester entièrement en euros. Baisse maximale cible de 10 % : non garantie.</p></details><script>
+<h1>ALPHA TRADER V6.5</h1><p>Simulation uniquement · aucun ordre réel</p><section><small>Portefeuille offensif expérimental — indépendant · départ 100 €</small><div class="big" id="expCapital">—</div><b id="expResult"></b><p id="expDecision"></p><div class="grid" id="expStats"></div><h3>Transactions expérimentales</h3><div id="expTrades"></div><small>Signaux horaires non validés statistiquement. Aucun rendement garanti. Ne pas additionner les deux portefeuilles.</small></section><section><small>Capital du portefeuille prudent · départ 100 €</small><div class="big" id="capital">—</div><b id="result"></b><p id="status">Chargement…</p><p id="decision"></p><p id="diagnostic"></p><p id="imports"></p><svg id="chart" viewBox="0 0 320 110" aria-label="Évolution du capital"></svg><small id="range"></small></section><section class="grid" id="stats"></section><section><h3>Position ouverte</h3><div id="position"></div></section><section><h3>Dernières transactions</h3><div id="trades"></div></section><details><summary>Analyses avancées et stratégies de comparaison</summary><p>Portefeuilles de recherche distincts, non cumulés au solde principal.</p><select id="pair"><option>XBTEUR</option></select><div id="research"></div></details><details><summary>Archives et limites</summary><p id="archives"></p><p>Frais hypothétiques taker de 0,8 % par ordre, glissement 0,1 %. Tests historiques sur bougies horaires, spread historique supposé 0,1 %, stress à 0,5 %. Sélection sur la première moitié, contrôle sur la seconde : 20 ventes minimum en sélection, 30 en validation et 8 semaines de sorties sous stress. Borne bootstrap indicative positive exigée. Pause après perte et limite journalière expérimentales. Filtre de volume 100 000 € sur 24h. Minimum 180 jours de bougies ; les périodes disjointes sont testées séparément. Les archives officielles Q1–Q3 2026 peuvent être importées automatiquement si le serveur accepte les requêtes HTTP partielles. Les manques ne sont pas comblés. Ces seuils sont expérimentaux, aucune validation indépendante après sélection. Tests recalculés sur fenêtres mobiles : biais de sélection et dépendance possibles. Aucune preuve de rentabilité. Le portefeuille principal peut rester entièrement en euros. Baisse maximale cible de 10 % : non garantie.</p></details><script>
 const el=x=>document.getElementById(x),f=x=>Number(x).toFixed(2),sign=x=>(x>0?'+':'')+f(x),names={cash:'Euros',hold:'Conservation',trend:'Tendance',breakout:'Cassure',pullback:'Repli',reversal:'Retour à la moyenne'};let last;
 const stat=(n,v)=>`<div><small>${n}</small><b>${v}</b></div>`;function table(d){return '<table><tr><th>Stratégie</th><th>Résultat</th><th>Baisse max.</th><th>Ventes</th></tr>'+Object.entries(d).map(([k,v])=>`<tr><td>${names[k]}</td><td class="${v.rendement<0?'neg':'pos'}">${sign(v.rendement)} %</td><td>${f(v.drawdown)} %</td><td>${v.ventes}</td></tr>`).join('')+'</table>'}
-function render(){const d=last;if(!d)return;const p=d.main;el('capital').textContent=f(p.capital)+' €';el('result').textContent=sign(p.rendement)+' € ('+sign(p.rendement)+' %)';el('result').className=p.rendement<0?'neg':'pos';const stale=!d.updated||Date.now()-Date.parse(d.updated)>180000;el('status').textContent=(stale?'Données anciennes ou en attente':d.paused?'Protection activée — achats suspendus':'Simulation active')+' · '+(d.updated?new Date(d.updated).toLocaleString('fr-FR'):'');el('decision').textContent=d.decision+' · '+(d.updated?d.univers.length-Object.keys(d.errors).filter(k=>d.univers.includes(k)).length:0)+' / '+d.univers.length+' flux sans erreur · '+Object.keys(d.errors).length+' erreurs';const diag=d.diagnostic||{};el('diagnostic').textContent='Historique ≥180 jours : '+(diag.loaded||0)+' / '+d.univers.length+' · stratégies admissibles : '+(diag.admissibles||0)+' · max '+f(diag.max_days||0)+' jours';el('imports').textContent=Object.entries(d.imports||{}).map(([k,v])=>k+' : '+v).join(' | ');const sel=el('pair');if(sel.options.length!==d.univers.length){const prior=sel.value;sel.replaceChildren(...d.univers.map(k=>new Option(k,k)));sel.value=prior||d.univers[0];}el('stats').innerHTML=stat('Euros disponibles',f(p.cash)+' €')+stat('Gains réalisés',sign(p.realise)+' €')+stat('Gains latents',sign(p.latent)+' €')+stat('Frais payés simulés',f(p.frais)+' €')+stat('Ventes gagnantes',p.gagnantes)+stat('Ventes perdantes ou nulles',p.ventes-p.gagnantes)+stat('Baisse maximale',f(p.drawdown)+' %')+stat('Taux de réussite',p.ventes?f(100*p.gagnantes/p.ventes)+' %':'—');el('position').textContent=p.position?p.position+' · '+names[p.strategie]:'Aucune — capital en euros';el('trades').textContent='';for(const t of [...p.transactions].reverse()){const row=document.createElement('p');row.textContent=new Date(t.date).toLocaleString('fr-FR')+' · '+t.action+' '+t.actif+' · '+(t.action==='ACHAT'?f(t.montant):sign(t.resultat))+' €'+(t.action==='VENTE'?' · '+f(t.net_pct)+' % · '+t.raison:'');el('trades').append(row)}if(!p.transactions.length)el('trades').textContent='Aucune transaction';const a=d.curve.map(x=>x[1]);const lo=Math.min(100,...a),hi=Math.max(100,...a);el('range').textContent=a.length?f(lo)+' € — '+f(hi)+' € (fenêtre affichée)':'';el('chart').innerHTML=a.length>1?`<polyline fill="none" stroke="${p.rendement<0?'#ff9292':'#72dbab'}" stroke-width="2" points="${a.map((v,i)=>`${5+310*i/(a.length-1)},${95-80*(v-lo)/Math.max(.01,hi-lo)}`).join(' ')}"/>`:'';const q=d.pairs[el('pair').value];el('research').innerHTML=q&&q.test?'<h3>Simulation parallèle</h3>'+table(q.shadow)+'<h3>Historique : fenêtre 1</h3>'+table(q.test.fenetres[0])+'<h3>Historique : fenêtre 2</h3>'+table(q.test.fenetres[1])+'<h3>Historique : fenêtre 3</h3>'+table(q.test.fenetres[2])+'<h3>Stress spread : fenêtre 3</h3>'+table(q.test.stress[2])+'<h3>Espérance nette par transaction (validation)</h3>'+Object.entries(q.test.expectancy).map(([k,x])=>'<p>'+names[k]+' : '+x.validation.n+' ventes ; moyenne '+(x.validation.moyenne===null?'—':sign(x.validation.moyenne)+' %')+' ; borne sous stress '+(x.stress.borne===null?'données insuffisantes':sign(x.stress.borne)+' %')+' ; '+x.stress.semaines+' semaines · '+x.refus.join(' ; ')+'</p>').join('')+'<p>Stratégies admissibles : '+(q.test.admissibles.map(n=>names[n]).join(', ')||'aucune')+'</p><p>'+q.test.bougies+' bougies / '+f(q.test.jours)+' jours / '+q.test.segments+' segments · spread actuel '+f(q.spread)+' % · volume 24h : '+f(q.turnover)+' € · bougies manquées : '+q.gaps+'</p>':'Données en attente';el('archives').textContent='V2 : '+(d.archives['2'].conserve?'conservée':'non trouvée')+' · V3 : '+(d.archives['3'].conserve?'conservée':'non trouvée')+' · V6 : '+(d.archives['6'].conserve?'conservée':'non trouvée')+' · V6.1 : '+(d.archives['61'].conserve?'conservée':'non trouvée')+' · V6.2 : '+(d.archives['62'].conserve?'conservée':'non trouvée')+' · V6.3 : '+(d.archives['63'].conserve?'conservée':'non trouvée')+'. Solde V6.3 repris si sauvegarde disponible.'}
+function render(){const d=last;if(!d)return;const e=d.experimental;if(e){el('expCapital').textContent=f(e.capital)+' €';el('expResult').textContent=sign(e.rendement)+' € ('+sign(e.rendement)+' %)';el('expResult').className=e.rendement<0?'neg':'pos';el('expDecision').textContent=e.decision;el('expStats').innerHTML=stat('Euros disponibles',f(e.cash)+' €')+stat('Frais simulés',f(e.frais)+' €')+stat('Ventes gagnantes',e.gagnantes)+stat('Ventes non gagnantes',e.ventes-e.gagnantes)+stat('Position',e.position||'Aucune')+stat('Moyenne nette par vente',e.mean_net===null?'—':sign(e.mean_net)+' %');el('expTrades').textContent='';for(const t of [...e.transactions].reverse()){const row=document.createElement('p');row.textContent=new Date(t.date).toLocaleString('fr-FR')+' · '+t.action+' '+t.actif+' · '+(t.action==='ACHAT'?f(t.montant)+' €':sign(t.resultat)+' € · '+t.raison);el('expTrades').append(row)}if(!e.transactions.length)el('expTrades').textContent='Aucune transaction';}const p=d.main;el('capital').textContent=f(p.capital)+' €';el('result').textContent=sign(p.rendement)+' € ('+sign(p.rendement)+' %)';el('result').className=p.rendement<0?'neg':'pos';const stale=!d.updated||Date.now()-Date.parse(d.updated)>180000;el('status').textContent=(stale?'Données anciennes ou en attente':d.paused?'Protection activée — achats suspendus':'Simulation active')+' · '+(d.updated?new Date(d.updated).toLocaleString('fr-FR'):'');el('decision').textContent=d.decision+' · '+(d.updated?d.univers.length-Object.keys(d.errors).filter(k=>d.univers.includes(k)).length:0)+' / '+d.univers.length+' flux sans erreur · '+Object.keys(d.errors).length+' erreurs';const diag=d.diagnostic||{};el('diagnostic').textContent='Historique ≥180 jours : '+(diag.loaded||0)+' / '+d.univers.length+' · stratégies admissibles : '+(diag.admissibles||0)+' · max '+f(diag.max_days||0)+' jours';el('imports').textContent=Object.entries(d.imports||{}).map(([k,v])=>k+' : '+v).join(' | ');const sel=el('pair');if(sel.options.length!==d.univers.length){const prior=sel.value;sel.replaceChildren(...d.univers.map(k=>new Option(k,k)));sel.value=prior||d.univers[0];}el('stats').innerHTML=stat('Euros disponibles',f(p.cash)+' €')+stat('Gains réalisés',sign(p.realise)+' €')+stat('Gains latents',sign(p.latent)+' €')+stat('Frais payés simulés',f(p.frais)+' €')+stat('Ventes gagnantes',p.gagnantes)+stat('Ventes perdantes ou nulles',p.ventes-p.gagnantes)+stat('Baisse maximale',f(p.drawdown)+' %')+stat('Taux de réussite',p.ventes?f(100*p.gagnantes/p.ventes)+' %':'—');el('position').textContent=p.position?p.position+' · '+names[p.strategie]:'Aucune — capital en euros';el('trades').textContent='';for(const t of [...p.transactions].reverse()){const row=document.createElement('p');row.textContent=new Date(t.date).toLocaleString('fr-FR')+' · '+t.action+' '+t.actif+' · '+(t.action==='ACHAT'?f(t.montant):sign(t.resultat))+' €'+(t.action==='VENTE'?' · '+f(t.net_pct)+' % · '+t.raison:'');el('trades').append(row)}if(!p.transactions.length)el('trades').textContent='Aucune transaction';const a=d.curve.map(x=>x[1]);const lo=Math.min(100,...a),hi=Math.max(100,...a);el('range').textContent=a.length?f(lo)+' € — '+f(hi)+' € (fenêtre affichée)':'';el('chart').innerHTML=a.length>1?`<polyline fill="none" stroke="${p.rendement<0?'#ff9292':'#72dbab'}" stroke-width="2" points="${a.map((v,i)=>`${5+310*i/(a.length-1)},${95-80*(v-lo)/Math.max(.01,hi-lo)}`).join(' ')}"/>`:'';const q=d.pairs[el('pair').value];el('research').innerHTML=q&&q.test?'<h3>Simulation parallèle</h3>'+table(q.shadow)+'<h3>Historique : fenêtre 1</h3>'+table(q.test.fenetres[0])+'<h3>Historique : fenêtre 2</h3>'+table(q.test.fenetres[1])+'<h3>Historique : fenêtre 3</h3>'+table(q.test.fenetres[2])+'<h3>Stress spread : fenêtre 3</h3>'+table(q.test.stress[2])+'<h3>Espérance nette par transaction (validation)</h3>'+Object.entries(q.test.expectancy).map(([k,x])=>'<p>'+names[k]+' : '+x.validation.n+' ventes ; moyenne '+(x.validation.moyenne===null?'—':sign(x.validation.moyenne)+' %')+' ; borne sous stress '+(x.stress.borne===null?'données insuffisantes':sign(x.stress.borne)+' %')+' ; '+x.stress.semaines+' semaines · '+x.refus.join(' ; ')+'</p>').join('')+'<p>Stratégies admissibles : '+(q.test.admissibles.map(n=>names[n]).join(', ')||'aucune')+'</p><p>'+q.test.bougies+' bougies / '+f(q.test.jours)+' jours / '+q.test.segments+' segments · spread actuel '+f(q.spread)+' % · volume 24h : '+f(q.turnover)+' € · bougies manquées : '+q.gaps+'</p>':'Données en attente';el('archives').textContent='V2 : '+(d.archives['2'].conserve?'conservée':'non trouvée')+' · V3 : '+(d.archives['3'].conserve?'conservée':'non trouvée')+' · V6 : '+(d.archives['6'].conserve?'conservée':'non trouvée')+' · V6.1 : '+(d.archives['61'].conserve?'conservée':'non trouvée')+' · V6.2 : '+(d.archives['62'].conserve?'conservée':'non trouvée')+' · V6.3 : '+(d.archives['63'].conserve?'conservée':'non trouvée')+'. V6.4 : '+(d.archives['64'].conserve?'conservée':'non trouvée')+' · Solde prudent repris si sauvegarde disponible.'}
 async function refresh(){try{const r=await fetch('/data',{cache:'no-store'});if(!r.ok)throw Error();last=await r.json();render()}catch(e){el('status').textContent='Connexion interrompue : chiffres potentiellement anciens'}}el('pair').onchange=render;refresh();setInterval(refresh,15000);
 </script></html>'''
 
@@ -489,17 +558,35 @@ def self_test():
         try:RangeZip('https://example.invalid/archive.zip')
         except OSError:pass
         else:raise AssertionError('Full download should be refused')
+    # Experimental entry with synthetic momentum, even when strict gate is empty.
+    rising=[[i*3600,100+i*.6,101+i*.6,99+i*.6,100+i*.6,10.] for i in range(250)]
+    assert experimental_signal(rising) is not None
+    s=fresh();testfeeds={k:(rising,249.3,249.4,1000000.) for k in PAIRS}
+    cycle(s,testfeeds,{},900001)
+    e=s['experimental'];assert e['p']['qty']>0 and s['main']['cash']==100
+    pair=e['p']['pair'];assert e['p']['cash']==80
+    cycle(s,testfeeds,{},900061);assert len(e['p']['trades'])==1
+    dropped=dict(testfeeds);dropped[pair]=(rising,235.,235.1,1000000.)
+    cycle(s,dropped,{},900121);assert e['p']['qty']==0 and e['p']['closed']==1 and e['cooldowns'][pair]==921721
+    cycle(s,dropped,{},900181);assert len(e['p']['trades'])==2
+    assert experimental_snapshot(s)['mean_net']<0
+    s=fresh();cycle(s,{'XBTEUR':testfeeds['XBTEUR']},{},900001);assert s['experimental']['p']['cash']==100
     print('Tests synthétiques réussis : frais, backtest chronologique, stress spread, absence de fuite future dans les indicateurs, doublons, flux incomplet, sauvegarde et rollback.')
 
 def main():
     if '--self-test' in sys.argv:self_test();return
     ROOT.mkdir(parents=True,exist_ok=True);s=json.loads(FILE.read_text()) if FILE.exists() else fresh()
-    if not FILE.exists() and (ROOT/'alpha_v63.json').exists():
+    if not FILE.exists() and (ROOT/'alpha_v64.json').exists():
+        s=json.loads((ROOT/'alpha_v64.json').read_text())
+        if s.get('version')!=64:raise ValueError('Sauvegarde V6.4 invalide')
+        s['version']=65
+    elif not FILE.exists() and (ROOT/'alpha_v63.json').exists():
         old=json.loads((ROOT/'alpha_v63.json').read_text())
         if old.get('version')!=63:raise ValueError('Sauvegarde V6.3 invalide')
-        s=old;s['version']=64
+        s=old;s['version']=65
         for q in s['pairs'].values():q.pop('history_revision',None);q['test']=None
-    if s.get('version')!=64:raise ValueError('Version de sauvegarde inattendue')
+    if s.get('version')!=65:raise ValueError('Version de sauvegarde inattendue')
+    s.setdefault('experimental',experimental_state())
     save(s)
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
